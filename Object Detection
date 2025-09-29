@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""
+drone_object_detection.py
+YOLOv5-based object detection for disaster-response drone.
+"""
+
+import argparse
+import os
+import time
+import cv2
+import torch
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--source", type=str, required=True,
+                   help="Video source: 0 (webcam), path to file, or RTSP/HTTP stream")
+    p.add_argument("--weights", type=str, default="yolov5s",
+                   help="Pretrained model name (yolov5s/m/l/x) or path to custom .pt")
+    p.add_argument("--conf-thres", type=float, default=0.4, help="Confidence threshold")
+    p.add_argument("--iou-thres", type=float, default=0.45, help="NMS IoU threshold")
+    p.add_argument("--device", type=str, default="", help="Device: 'cpu' or '0' for GPU")
+    p.add_argument("--display", action="store_true", help="Show video window")
+    p.add_argument("--save-dir", type=str, default=None, help="Folder to save annotated frames")
+    return p.parse_args()
+
+def load_model(weights, device):
+    if weights.startswith("yolov5"):
+        model = torch.hub.load("ultralytics/yolov5", weights, pretrained=True)
+    else:
+        model = torch.hub.load("ultralytics/yolov5", "custom", path=weights)
+    if device:
+        model.to(device)
+    model.eval()
+    return model
+
+def draw_boxes(frame, detections, names):
+    for *xyxy, conf, cls in detections:
+        x1, y1, x2, y2 = map(int, xyxy)
+        label = f"{names[int(cls)]} {conf:.2f}"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        cv2.putText(frame, label, (x1, y1 - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+def main():
+    args = parse_args()
+    device = "cuda:0" if torch.cuda.is_available() and args.device == "" else (args.device or "cpu")
+    print("Using device:", device)
+
+    model = load_model(args.weights, device)
+    names = model.names
+
+    cap = cv2.VideoCapture(int(args.source) if args.source.isdigit() else args.source)
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video source {args.source}")
+
+    os.makedirs(args.save_dir, exist_ok=True) if args.save_dir else None
+
+    frame_idx, fps_smooth, t0 = 0, 0.0, time.time()
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        results = model(frame, size=640)
+        detections = results.xyxy[0].cpu().numpy()
+        draw_boxes(frame, detections, names)
+
+        frame_idx += 1
+        t1 = time.time()
+        fps = 1.0 / (t1 - t0) if t1 > t0 else 0
+        fps_smooth = 0.9 * fps_smooth + 0.1 * fps if fps_smooth else fps
+        t0 = t1
+        cv2.putText(frame, f"FPS: {fps_smooth:.1f}", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+
+        if args.save_dir:
+            cv2.imwrite(os.path.join(args.save_dir, f"frame_{frame_idx:06d}.jpg"), frame)
+        if args.display:
+            cv2.imshow("Drone Object Detection", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
