@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""
+drone_victim_detector.py
+Real-time victim (person) detection for disaster-response drone using YOLOv5 (PyTorch Hub).
+Usage:
+    python drone_victim_detector.py --source rtsp://<drone-stream> --weights yolov5s --save-frames ./detections
+    python drone_victim_detector.py --source 0                     # webcam for testing
+"""
+
+import argparse
+import time
+import os
+import cv2
+import torch
+import numpy as np
+
+def parse_args():
+    p = argparse.ArgumentParser(description="YOLOv5-based victim detection for drone")
+    p.add_argument("--source", type=str, required=True,
+                   help="Video source (0 for webcam, filename, or RTSP/HTTP stream)")
+    p.add_argument("--weights", type=str, default="yolov5s",
+                   help="YOLOv5 model from torch.hub (yolov5s/m/l/x) or path to custom .pt")
+    p.add_argument("--conf-thres", type=float, default=0.4, help="Detection confidence threshold")
+    p.add_argument("--iou-thres", type=float, default=0.45, help="NMS IoU threshold")
+    p.add_argument("--device", type=str, default="", help="CUDA device, e.g. '0' or 'cpu' (leave blank for auto)")
+    p.add_argument("--save-frames", type=str, default=None, help="Save annotated frames to folder")
+    p.add_argument("--display", action="store_true", help="Show window with detections (useful for testing)")
+    p.add_argument("--min-area", type=int, default=500, help="Minimum bbox area (px) to consider a valid victim")
+    return p.parse_args()
+
+def load_model(weights, device):
+    # torch.hub will download model if using 'yolov5s' etc. or load custom path
+    model = torch.hub.load("ultralytics/yolov5", weights, pretrained=True) if weights.endswith('s') or weights.startswith('yolov5') else torch.hub.load("ultralytics/yolov5", "custom", path=weights)
+    if device:
+        model.to(device)
+    model.eval()
+    return model
+
+def draw_boxes(img, dets, names):
+    # dets: xyxy, conf, cls
+    for *xyxy, conf, cls in dets:
+        x1, y1, x2, y2 = map(int, xyxy)
+        label = f"{names[int(cls)]} {conf:.2f}"
+        cv2.rectangle(img, (x1, y1), (x2, y2), (0,255,0), 2)
+        txt_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
+        cv2.rectangle(img, (x1, y1 - txt_size[1] - 6), (x1 + txt_size[0] + 6, y1), (0,255,0), -1)
+        cv2.putText(img, label, (x1+3, y1-4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,0,0), 1)
+
+def area_ok(xyxy, min_area):
+    x1, y1, x2, y2 = map(int, xyxy)
+    return (x2-x1)*(y2-y1) >= min_area
+
+def alert_callback(detection_info):
+    """
+    Replace this with any alerting mechanism:
+    - send HTTP POST to command center
+    - log to file
+    - trigger beacon on the drone
+    """
+    print("[ALERT] Victim detected:", detection_info)
+
+def main():
+    args = parse_args()
+    # Auto device
+    device = "cuda:0" if torch.cuda.is_available() and args.device=="" else (args.device if args.device else "cpu")
+    print("Using device:", device)
+
+    # Load model
+    model = load_model(args.weights, device)
+    names = model.names  # class names, COCO by default
+
+    # Open video source
+    cap = cv2.VideoCapture(int(args.source) if args.source.isdigit() else args.source)
+    if not cap.isOpened():
+        raise RuntimeError(f"Error opening video source {args.source}")
+
+    os.makedirs(args.save_frames, exist_ok=True) if args.save_frames else None
+
+    frame_idx = 0
+    fps_smooth = 0.0
+    t0 = time.time()
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                print("Stream ended or failed, retrying in 1s...")
+                time.sleep(1)
+                break
+
+            h0, w0 = frame.shape[:2]
+            # YOLOv5 accepts numpy arrays directly
+            results = model(frame, size=640)  # inference (size can be tuned)
+            # results.xyxy[0] -> tensor: [x1,y1,x2,y2,conf,cls]
+            detections = results.xyxy[0].cpu().numpy()
+
+            victims = []
+            for det in detections:
+                x1,y1,x2,y2,conf,cls = det
+                cls = int(cls)
+                # Default COCO person class id is 0
+                if names[cls].lower() in ("person","people"):
+                    if area_ok((x1,y1,x2,y2), args.min_area) and conf >= args.conf_thres:
+                        victims.append((x1,y1,x2,y2,conf,cls))
+
+            # Draw boxes and alerts
+            draw_boxes(frame, victims, names)
+            if victims:
+                # Build detection info
+                info = [{"bbox":[int(v[0]),int(v[1]),int(v[2]),int(v[3])],"conf":float(v[4])} for v in victims]
+                alert_callback(info)
+
+            # FPS calculation
+            frame_idx += 1
+            t1 = time.time()
+            fps = 1.0 / (t1 - t0) if t1 != t0 else 0.0
+            fps_smooth = 0.9*fps_smooth + 0.1*fps if fps_smooth else fps
+            t0 = t1
+            cv2.putText(frame, f"FPS: {fps_smooth:.1f}", (10,30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,255,255), 2)
+
+            # Save or display
+            if args.save_frames:
+                out_path = os.path.join(args.save_frames, f"frame_{frame_idx:06d}.jpg")
+                cv2.imwrite(out_path, frame)
+
+            if args.display:
+                cv2.imshow("Victim Detection", frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
